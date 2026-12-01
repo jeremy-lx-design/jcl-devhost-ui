@@ -595,6 +595,18 @@ void jcl_dhui_stat_row(const char *k, const char *fmt, ...)
     igTextUnformatted(buf, NULL);
 }
 
+/* Names of the jcl bits set in a status register (jcl_status.h). */
+static void status_names(uint32_t st, char *buf, size_t cap)
+{
+    static const char *const names[16] = { "adopted", "wifi", "server", "time", "ble", "authed", "ota", "unconfirmed",
+                                           "net-trial", "identify", "screen", "reboot", NULL, NULL, NULL, "FAULT" };
+    size_t n = 0;
+    buf[0] = '\0';
+    for (int i = 0; i < 16 && n < cap; i++) {
+        if ((st & (1u << i)) && names[i]) n += (size_t)snprintf(buf + n, cap - n, "%s%s", n ? " " : "", names[i]);
+    }
+}
+
 static void tab_stats(jcl_dhui_t *ui)
 {
     ui->stats_tab = true;
@@ -615,6 +627,11 @@ static void tab_stats(jcl_dhui_t *ui)
             jcl_dhui_stat_row("Wi-Fi", "not connected");
         }
         jcl_dhui_stat_row("MQTT", "%s", jbool(s, "mqtt") ? "connected" : "not connected");
+        if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(s, "st"))) {
+            char flags[160];
+            status_names((uint32_t)jnum(s, "st", 0), flags, sizeof(flags));
+            jcl_dhui_stat_row("Status", "0x%08x %s", (unsigned)jnum(s, "st", 0), flags);
+        }
         if (ui->cfg.stats_rows) ui->cfg.stats_rows(ui->cfg.user, s);
         igEndTable();
     }
