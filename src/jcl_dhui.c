@@ -269,10 +269,10 @@ void        jcl_dhui_draw_system(jcl_dhui_t *ui) {
     if (igIsItemHovered(0)) {
         igSetTooltip("Stored in %s", ui->sys->path);
     }
-    char hex[65];
-    jcl_system_key_hex(ui->sys, hex);
     igCheckbox("Show key", &ui->show_key);
     if (ui->show_key) {
+        char hex[65];
+        jcl_system_key_hex(ui->sys, hex);
         igTextWrapped("%s", hex);
         if (igSmallButton("Copy key")) {
             igSetClipboardText(hex);
