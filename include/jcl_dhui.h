@@ -52,7 +52,7 @@ typedef struct {
     void (*on_config)(void *user, const cJSON *config); /* a new config was loaded: refresh your forms */
     void (*stats_rows)(void *user, const cJSON *stats); /* extra rows in the Stats tab (jcl_dhui_stat_row) */
     /*
-     * Boards on USB (jcl-esp-flash, Windows): offered for adoption or flashing.
+     * Boards on USB (jcl-devhost with JCL_DEVHOST_FLASH): offered for adoption or flashing.
      * fw_dir: folder holding ESP-IDF build dirs (NULL or "": no flashing);
      * fw_project: only builds of this project are offered (NULL: any).
      */

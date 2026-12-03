@@ -10,8 +10,8 @@
 
 #include "jcl_paths.h"
 #include "jcl_cjson.h"
-#if JCL_DHUI_USB
-#include "jcl_esp_flash.h"
+#if JCL_DEVHOST_FLASH
+#include "jcl_flash.h"
 #define MAX_USB    8
 #define MAX_BUILDS 8
 
@@ -108,7 +108,7 @@ struct jcl_dhui {
 
     uint64_t       auto_adopt_addr; /* adopt this node as soon as a session reaches it */
     double         auto_adopt_until;
-#if JCL_DHUI_USB
+#if JCL_DEVHOST_FLASH
     usb_t          usb[MAX_USB];
     int            n_usb;
     double         next_usb;
@@ -150,7 +150,7 @@ jcl_dhui_t *jcl_dhui_create(const jcl_dhui_cfg_t *cfg) {
     if (ui->ble) {
         blelink_scan_start(ui->ble);
     }
-#if JCL_DHUI_USB
+#if JCL_DEVHOST_FLASH
     ui->adopt_after = true;
 #endif
     return ui;
@@ -161,7 +161,7 @@ void jcl_dhui_destroy(jcl_dhui_t *ui) {
         return;
     }
     jcl_node_close(&ui->node);
-#if JCL_DHUI_USB
+#if JCL_DEVHOST_FLASH
     jcl_flash_destroy(ui->flash);
 #endif
     free(ui);
@@ -293,7 +293,7 @@ static void auto_adopt_tick(jcl_dhui_t *ui) {
     }
 }
 
-#if JCL_DHUI_USB
+#if JCL_DEVHOST_FLASH
 static uint64_t bt_addr(const uint8_t base[6]) {
     uint8_t m[6];
     jcl_mac_add(base, 2, m); /* Bluetooth address = base MAC + 2 */
@@ -502,7 +502,7 @@ static void draw_new_boards(jcl_dhui_t *ui) {
     const uint8_t adopted = ui->cfg.beacon.flag_adopted;
     char          text[160];
     int           shown = 0;
-#if JCL_DHUI_USB
+#if JCL_DEVHOST_FLASH
     const char *proj = ui->cfg.fw_project ? ui->cfg.fw_project : "this firmware";
     bool        busy = ui->flash && jcl_flash_busy(ui->flash);
     for (int i = 0; i < ui->n_usb; i++) {
@@ -537,7 +537,7 @@ static void draw_new_boards(jcl_dhui_t *ui) {
     for (int i = 0; i < MAX_SEEN; i++) {
         seen_t *s = &ui->seen[i];
         if (!s->used || (s->flags & adopted) || ui->now - s->last_seen > SEEN_TIMEOUT_S) continue;
-#if JCL_DHUI_USB
+#if JCL_DEVHOST_FLASH
         if (usb_by_addr(ui, s->addr)) continue; /* listed above */
 #endif
         new_boards_header(&shown);
@@ -550,7 +550,7 @@ static void draw_new_boards(jcl_dhui_t *ui) {
         new_boards_header(&shown);
         new_board_row("Adopting...", true, NULL, "adopting");
     }
-#if JCL_DHUI_USB
+#if JCL_DEVHOST_FLASH
     if (ui->flash) draw_flash_modal(ui);
 #endif
     if (shown) igSpacing();
@@ -588,7 +588,7 @@ void jcl_dhui_draw_nodes(jcl_dhui_t *ui) {
             blelink_addr_str(s->addr, addr);
             char label[80];
             snprintf(label, sizeof(label), "%s\n%s", s->name[0] ? s->name : "(no name)", addr);
-#if JCL_DHUI_USB
+#if JCL_DEVHOST_FLASH
             const usb_t *u = usb_by_addr(ui, s->addr);
             if (u)
                 snprintf(label, sizeof(label), "%s  (USB %s)\n%s", s->name[0] ? s->name : "(no name)", u->p.port, addr);
@@ -1074,7 +1074,7 @@ void jcl_dhui_tick(jcl_dhui_t *ui, double now) {
     }
     jcl_node_tick(&ui->node, now);
     auto_adopt_tick(ui);
-#if JCL_DHUI_USB
+#if JCL_DEVHOST_FLASH
     usb_poll(ui);
     flash_poll(ui);
 #endif

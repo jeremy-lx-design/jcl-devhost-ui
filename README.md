@@ -2,7 +2,7 @@
 
 Dear ImGui panels to manage jcl-devrpc devices.
 
-New boards (unadopted nodes nearby, boards on USB to adopt or flash with jcl-esp-flash), nearby devices (from their beacon), the selected device's session (adopt, identify, disconnect, retry, automatic reconnect after a restart), configuration tabs (built in: Network with shared or per-device settings and Wi-Fi scan, Stats, Maintenance; your app adds its own tabs and stats rows), and the system panel (id, key, import, shared network settings sent to every device).
+New boards (unadopted nodes nearby, boards on USB to adopt or flash, when jcl-devhost is built with esp-serial-flasher), nearby devices (from their beacon), the selected device's session (adopt, identify, disconnect, retry, automatic reconnect after a restart), configuration tabs (built in: Network with shared or per-device settings and Wi-Fi scan, Stats, Maintenance; your app adds its own tabs and stats rows), and the system panel (id, key, import, shared network settings sent to every device).
 
 Part of the jcl libraries (category: Desktop). Used by [ble-tracking](https://github.com/jeremy-lx-design/ble-tracking).
 
