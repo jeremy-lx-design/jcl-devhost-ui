@@ -2,8 +2,9 @@
  * jcl-devhost-ui: Dear ImGui panels to manage jcl-devrpc devices: nearby
  * devices (from their beacon), the selected device's session (adopt,
  * identify, disconnect), configuration tabs (built in: Network, Stats,
- * Maintenance; the application adds its own), and the system panel (id,
- * key, import, shared network settings).
+ * Maintenance; the application adds its own), the system panel (id,
+ * key, import, shared network settings), and new boards found nearby or on
+ * USB, to adopt or flash.
  */
 #pragma once
 
@@ -50,7 +51,14 @@ typedef struct {
     int                   n_tabs;
     void (*on_config)(void *user, const cJSON *config); /* a new config was loaded: refresh your forms */
     void (*stats_rows)(void *user, const cJSON *stats); /* extra rows in the Stats tab (jcl_dhui_stat_row) */
-    void *user;
+    /*
+     * Boards on USB (jcl-esp-flash, Windows): offered for adoption or flashing.
+     * fw_dir: folder holding ESP-IDF build dirs (NULL or "": no flashing);
+     * fw_project: only builds of this project are offered (NULL: any).
+     */
+    const char *(*fw_dir)(void *user);
+    const char *fw_project;
+    void       *user;
 } jcl_dhui_cfg_t;
 
 jcl_dhui_t *jcl_dhui_create(const jcl_dhui_cfg_t *cfg);

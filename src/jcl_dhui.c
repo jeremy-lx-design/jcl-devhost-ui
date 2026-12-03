@@ -10,6 +10,23 @@
 
 #include "jcl_paths.h"
 #include "jcl_cjson.h"
+#if JCL_DHUI_USB
+#include "jcl_esp_flash.h"
+#define MAX_USB    8
+#define MAX_BUILDS 8
+
+/* A board on USB. mac: from the USB serial number, or learned by a probe. */
+typedef struct {
+    jcl_usb_port_t p;
+    double         since; /* first seen (or last restarted by us) */
+    bool           has_mac;
+    uint8_t        mac[6];
+    char           chip[16]; /* known once probed */
+    uint32_t       flash_bytes;
+} usb_t;
+
+enum { FP_NONE, FP_PROBING, FP_CHOOSE, FP_WRITING, FP_DONE };
+#endif
 
 #define MAX_SEEN       64
 #define SEEN_TIMEOUT_S 15.0
@@ -88,6 +105,26 @@ struct jcl_dhui {
     bool           net_loaded;
     char           imp_id[JCL_SYSTEM_ID_MAX];
     char           imp_key[65];
+
+    uint64_t       auto_adopt_addr; /* adopt this node as soon as a session reaches it */
+    double         auto_adopt_until;
+#if JCL_DHUI_USB
+    usb_t          usb[MAX_USB];
+    int            n_usb;
+    double         next_usb;
+    jcl_flash_t   *flash;
+    char           flash_port[32];
+    int            flash_phase;
+    bool           flash_identify; /* probe only, no dialog */
+    bool           flash_open_req;
+    bool           flash_has_mac;
+    uint8_t        flash_mac[6];
+    jcl_fw_build_t builds[MAX_BUILDS];
+    int            n_builds;
+    int            pick;
+    bool           erase_all;
+    bool           adopt_after;
+#endif
 };
 
 void jcl_dhui_toast(jcl_dhui_t *ui, const char *fmt, ...) {
@@ -113,6 +150,9 @@ jcl_dhui_t *jcl_dhui_create(const jcl_dhui_cfg_t *cfg) {
     if (ui->ble) {
         blelink_scan_start(ui->ble);
     }
+#if JCL_DHUI_USB
+    ui->adopt_after = true;
+#endif
     return ui;
 }
 
@@ -121,6 +161,9 @@ void jcl_dhui_destroy(jcl_dhui_t *ui) {
         return;
     }
     jcl_node_close(&ui->node);
+#if JCL_DHUI_USB
+    jcl_flash_destroy(ui->flash);
+#endif
     free(ui);
 }
 
@@ -206,7 +249,315 @@ void        jcl_dhui_draw_banner(jcl_dhui_t *ui) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* New boards: unadopted nodes nearby, boards on USB to adopt or flash  */
+
+#define USB_POLL_S   1.5
+#define USB_GRACE_S  12.0 /* a board just plugged in needs time to boot and advertise */
+#define AUTO_ADOPT_S 90.0
+
+static seen_t *seen_by_addr(jcl_dhui_t *ui, uint64_t addr) {
+    for (int i = 0; i < MAX_SEEN; i++) {
+        if (ui->seen[i].used && ui->seen[i].addr == addr && ui->now - ui->seen[i].last_seen <= SEEN_TIMEOUT_S) {
+            return &ui->seen[i];
+        }
+    }
+    return NULL;
+}
+
+/* Adopt as soon as the session reaches the unadopted state (see auto_adopt_tick). */
+static void adopt(jcl_dhui_t *ui, uint64_t addr, const char *name) {
+    ui->auto_adopt_addr  = addr;
+    ui->auto_adopt_until = ui->now + AUTO_ADOPT_S;
+    if (!(ui->node.addr == addr && ui->node.state != JCL_NODE_IDLE && !ui->node.remote)) connect_to(ui, addr, name);
+}
+
+static void auto_adopt_tick(jcl_dhui_t *ui) {
+    if (!ui->auto_adopt_addr) return;
+    if (ui->now > ui->auto_adopt_until) {
+        ui->auto_adopt_addr = 0;
+        return;
+    }
+    jcl_node_t *n = &ui->node;
+    if (n->remote || n->addr != ui->auto_adopt_addr || n->state == JCL_NODE_IDLE) {
+        /* a board just flashed: connect once its beacon shows up */
+        seen_t *s = seen_by_addr(ui, ui->auto_adopt_addr);
+        if (s && !(s->flags & ui->cfg.beacon.flag_adopted)) connect_to(ui, s->addr, s->name);
+        return;
+    }
+    if (n->state == JCL_NODE_UNADOPTED) {
+        jcl_node_adopt(n);
+        ui->auto_adopt_addr = 0;
+    } else if (n->state == JCL_NODE_READY) {
+        ui->auto_adopt_addr = 0; /* already adopted */
+    }
+}
+
+#if JCL_DHUI_USB
+static uint64_t bt_addr(const uint8_t base[6]) {
+    uint8_t m[6];
+    jcl_mac_add(base, 2, m); /* Bluetooth address = base MAC + 2 */
+    uint64_t v = 0;
+    for (int i = 0; i < 6; i++) v = v << 8 | m[i];
+    return v;
+}
+
+static usb_t *usb_by_addr(jcl_dhui_t *ui, uint64_t addr) {
+    for (int i = 0; i < ui->n_usb; i++) {
+        if (ui->usb[i].has_mac && bt_addr(ui->usb[i].mac) == addr) return &ui->usb[i];
+    }
+    return NULL;
+}
+
+static usb_t *usb_by_port(jcl_dhui_t *ui, const char *port) {
+    for (int i = 0; i < ui->n_usb; i++) {
+        if (strcmp(ui->usb[i].p.port, port) == 0) return &ui->usb[i];
+    }
+    return NULL;
+}
+
+static void usb_poll(jcl_dhui_t *ui) {
+    if (ui->now < ui->next_usb) return;
+    ui->next_usb = ui->now + USB_POLL_S;
+    jcl_usb_port_t ports[MAX_USB];
+    int            n = jcl_usb_list(ports, MAX_USB);
+    usb_t          next[MAX_USB];
+    for (int i = 0; i < n; i++) {
+        usb_t *u = &next[i];
+        memset(u, 0, sizeof(*u));
+        u->p     = ports[i];
+        u->since = ui->now;
+        if (u->p.has_mac) {
+            memcpy(u->mac, u->p.mac, 6);
+            u->has_mac = true;
+        }
+        usb_t *o = usb_by_port(ui, u->p.port);
+        if (o && o->p.vid == u->p.vid && o->p.pid == u->p.pid) {
+            u->since       = o->since;
+            u->flash_bytes = o->flash_bytes;
+            memcpy(u->chip, o->chip, sizeof(u->chip));
+            if (o->has_mac && !u->has_mac) { /* learned by a probe */
+                memcpy(u->mac, o->mac, 6);
+                u->has_mac = true;
+            }
+        }
+    }
+    memcpy(ui->usb, next, sizeof(next[0]) * n);
+    ui->n_usb = n;
+}
+
+static const char *fw_dir(jcl_dhui_t *ui) {
+    const char *d = ui->cfg.fw_dir ? ui->cfg.fw_dir(ui->cfg.user) : NULL;
+    return d && d[0] ? d : NULL;
+}
+
+/* Builds that fit the probed board; picks the one using most of its flash. */
+static void pick_builds(jcl_dhui_t *ui, const char *chip, uint32_t flash_bytes) {
+    jcl_fw_build_t all[MAX_BUILDS];
+    int            n = fw_dir(ui) ? jcl_fw_scan(fw_dir(ui), all, MAX_BUILDS) : 0;
+    ui->n_builds     = 0;
+    for (int i = 0; i < n; i++) {
+        const jcl_fw_build_t *b = &all[i];
+        if (ui->cfg.fw_project && strcmp(b->project, ui->cfg.fw_project) != 0) continue;
+        if (strcmp(b->chip, chip) != 0) continue;
+        if (flash_bytes && b->flash_bytes > flash_bytes) continue;
+        ui->builds[ui->n_builds++] = *b;
+    }
+    ui->pick = 0;
+    for (int i = 1; i < ui->n_builds; i++) {
+        if (ui->builds[i].flash_bytes > ui->builds[ui->pick].flash_bytes) ui->pick = i;
+    }
+}
+
+static void open_flash(jcl_dhui_t *ui, const usb_t *u, bool identify_only) {
+    if (!ui->flash) ui->flash = jcl_flash_create();
+    jcl_flash_reset(ui->flash);
+    snprintf(ui->flash_port, sizeof(ui->flash_port), "%s", u->p.port);
+    ui->flash_identify = identify_only;
+    ui->flash_phase    = FP_PROBING;
+    ui->flash_open_req = !identify_only;
+    jcl_flash_probe(ui->flash, u->p.port);
+}
+
+static void flash_poll(jcl_dhui_t *ui) {
+    if (!ui->flash || ui->flash_phase == FP_NONE) return;
+    jcl_flash_status_t st;
+    jcl_flash_status(ui->flash, &st);
+    usb_t *u = usb_by_port(ui, st.port);
+    if (ui->flash_phase == FP_PROBING && st.state == JCL_FLASH_DONE) {
+        if (u) {
+            snprintf(u->chip, sizeof(u->chip), "%s", st.chip);
+            u->flash_bytes = st.flash_bytes;
+            if (st.has_mac) {
+                memcpy(u->mac, st.mac, 6);
+                u->has_mac = true;
+            }
+            u->since = ui->now; /* it restarted: give it time to advertise */
+        }
+        ui->flash_has_mac = st.has_mac;
+        memcpy(ui->flash_mac, st.mac, 6);
+        if (ui->flash_identify) {
+            ui->flash_phase = FP_NONE;
+        } else {
+            pick_builds(ui, st.chip, st.flash_bytes);
+            ui->flash_phase = FP_CHOOSE;
+        }
+    } else if (ui->flash_phase == FP_PROBING && st.state == JCL_FLASH_FAILED && ui->flash_identify) {
+        jcl_dhui_toast(ui, "%s: %s", st.port, st.error);
+        ui->flash_phase = FP_NONE;
+    } else if (ui->flash_phase == FP_WRITING && st.state == JCL_FLASH_DONE) {
+        ui->flash_phase = FP_DONE;
+        if (u) u->since = ui->now;
+        if (ui->adopt_after && ui->flash_has_mac) {
+            ui->auto_adopt_addr  = bt_addr(ui->flash_mac);
+            ui->auto_adopt_until = ui->now + AUTO_ADOPT_S;
+        }
+    }
+}
+
+static void draw_flash_modal(jcl_dhui_t *ui) {
+    if (ui->flash_open_req) {
+        igOpenPopup_Str("Flash board", 0);
+        ui->flash_open_req = false;
+    }
+    igSetNextWindowSize(V2(520, 0), ImGuiCond_Appearing);
+    if (!igBeginPopupModal("Flash board", NULL, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    jcl_flash_status_t st;
+    jcl_flash_status(ui->flash, &st);
+    igText("Board on %s", ui->flash_port);
+    if (st.chip[0]) {
+        igSameLine(0, -1);
+        igTextDisabled("%s, %u MB flash", st.chip, (unsigned)(st.flash_bytes >> 20));
+    }
+    igSeparator();
+    bool close = false;
+    if (st.state == JCL_FLASH_FAILED) {
+        igTextColored(COL_BAD, "%s", st.error);
+        if (igButton("Retry", V2(120, 0))) {
+            usb_t *u = usb_by_port(ui, ui->flash_port);
+            if (u) open_flash(ui, u, false);
+        }
+        igSameLine(0, -1);
+        close = igButton("Close", V2(120, 0));
+    } else if (ui->flash_phase == FP_PROBING || ui->flash_phase == FP_WRITING) {
+        igText("%s...", st.step[0] ? st.step : "Starting");
+        if (ui->flash_phase == FP_WRITING) igProgressBar(st.pct / 100.0f, V2(-1, 0), NULL);
+    } else if (ui->flash_phase == FP_CHOOSE) {
+        if (!ui->n_builds) {
+            igTextWrapped("No %s build for %s in %s. Build the firmware first.",
+                          ui->cfg.fw_project ? ui->cfg.fw_project : "firmware", st.chip,
+                          fw_dir(ui) ? fw_dir(ui) : "(no firmware folder set)");
+        }
+        for (int i = 0; i < ui->n_builds; i++) {
+            const jcl_fw_build_t *b    = &ui->builds[i];
+            const char           *base = strrchr(b->dir, '/');
+            char                  label[160];
+            snprintf(label, sizeof(label), "%s  (%s, %u MB, %s)##%d", b->board, b->version,
+                     (unsigned)(b->flash_bytes >> 20), base ? base + 1 : b->dir, i);
+            if (igRadioButton_Bool(label, ui->pick == i)) ui->pick = i;
+        }
+        igSpacing();
+        igCheckbox("Erase everything first (settings too)", &ui->erase_all);
+        igCheckbox("Adopt it when it starts", &ui->adopt_after);
+        igSpacing();
+        igBeginDisabled(!ui->n_builds);
+        if (igButton("Flash", V2(120, 0))) {
+            jcl_flash_write(ui->flash, ui->flash_port, &ui->builds[ui->pick], ui->erase_all);
+            ui->flash_phase = FP_WRITING;
+        }
+        igEndDisabled();
+        igSameLine(0, -1);
+        close = igButton("Cancel", V2(120, 0));
+    } else if (ui->flash_phase == FP_DONE) {
+        igTextColored(COL_OK, "Flashed. The board is restarting.");
+        if (ui->auto_adopt_addr) igTextDisabled("It will be adopted as soon as it shows up nearby.");
+        close = igButton("Close", V2(120, 0));
+    }
+    if (close) {
+        ui->flash_phase = FP_NONE;
+        igCloseCurrentPopup();
+    }
+    igEndPopup();
+}
+#endif
+
+static bool new_board_row(const char *text, bool dim, const char *button, const char *id) {
+    igPushID_Str(id);
+    if (dim) igTextDisabled("%s", text);
+    else igText("%s", text);
+    bool clicked = false;
+    if (button) {
+        igSameLine(0, -1);
+        clicked = igSmallButton(button);
+    }
+    igPopID();
+    return clicked;
+}
+
+static void new_boards_header(int *shown) {
+    if (!(*shown)++) igSeparatorText("New boards");
+}
+
+static void draw_new_boards(jcl_dhui_t *ui) {
+    const uint8_t adopted = ui->cfg.beacon.flag_adopted;
+    char          text[160];
+    int           shown = 0;
+#if JCL_DHUI_USB
+    const char *proj = ui->cfg.fw_project ? ui->cfg.fw_project : "this firmware";
+    bool        busy = ui->flash && jcl_flash_busy(ui->flash);
+    for (int i = 0; i < ui->n_usb; i++) {
+        usb_t  *u = &ui->usb[i];
+        seen_t *s = u->has_mac && ui->ble ? seen_by_addr(ui, bt_addr(u->mac)) : NULL;
+        if (s && (s->flags & adopted)) continue; /* one of ours, nothing to do */
+        new_boards_header(&shown);
+        if (s) {
+            snprintf(text, sizeof(text), "%s on %s isn't adopted", s->name[0] ? s->name : "A node", u->p.port);
+            if (new_board_row(text, false, "Adopt", u->p.port)) adopt(ui, s->addr, s->name);
+        } else if (!u->has_mac) {
+            snprintf(text, sizeof(text), "%s: %s serial board", u->p.port, u->p.desc);
+            if (new_board_row(text, false, busy ? NULL : "Identify", u->p.port)) open_flash(ui, u, true);
+        } else if (ui->ble && ui->now - u->since < USB_GRACE_S) {
+            snprintf(text, sizeof(text), "%s: board found, waiting for it to advertise...", u->p.port);
+            new_board_row(text, true, NULL, u->p.port);
+        } else {
+            if (ui->ble)
+                snprintf(text, sizeof(text), "%s: %s isn't running %s", u->p.port, u->chip[0] ? u->chip : "board",
+                         proj);
+            else snprintf(text, sizeof(text), "%s: ESP32 board (no Bluetooth, firmware unknown)", u->p.port);
+            const char *btn = busy || !fw_dir(ui) ? NULL : "Flash...";
+            if (new_board_row(text, false, btn, u->p.port)) open_flash(ui, u, false);
+        }
+    }
+    if (ui->flash_phase == FP_PROBING && ui->flash_identify) {
+        new_boards_header(&shown);
+        snprintf(text, sizeof(text), "Identifying %s...", ui->flash_port);
+        new_board_row(text, true, NULL, "identify");
+    }
+#endif
+    for (int i = 0; i < MAX_SEEN; i++) {
+        seen_t *s = &ui->seen[i];
+        if (!s->used || (s->flags & adopted) || ui->now - s->last_seen > SEEN_TIMEOUT_S) continue;
+#if JCL_DHUI_USB
+        if (usb_by_addr(ui, s->addr)) continue; /* listed above */
+#endif
+        new_boards_header(&shown);
+        snprintf(text, sizeof(text), "%s nearby isn't adopted", s->name[0] ? s->name : "A node");
+        char id[24];
+        snprintf(id, sizeof(id), "ble%llx", (unsigned long long)s->addr);
+        if (new_board_row(text, false, "Adopt", id)) adopt(ui, s->addr, s->name);
+    }
+    if (ui->auto_adopt_addr) {
+        new_boards_header(&shown);
+        new_board_row("Adopting...", true, NULL, "adopting");
+    }
+#if JCL_DHUI_USB
+    if (ui->flash) draw_flash_modal(ui);
+#endif
+    if (shown) igSpacing();
+}
+
 void jcl_dhui_draw_nodes(jcl_dhui_t *ui) {
+    draw_new_boards(ui);
     const jcl_dhui_beacon_t *b = &ui->cfg.beacon;
     igSeparatorText("Nearby nodes");
     if (!ui->ble) {
@@ -237,6 +588,11 @@ void jcl_dhui_draw_nodes(jcl_dhui_t *ui) {
             blelink_addr_str(s->addr, addr);
             char label[80];
             snprintf(label, sizeof(label), "%s\n%s", s->name[0] ? s->name : "(no name)", addr);
+#if JCL_DHUI_USB
+            const usb_t *u = usb_by_addr(ui, s->addr);
+            if (u)
+                snprintf(label, sizeof(label), "%s  (USB %s)\n%s", s->name[0] ? s->name : "(no name)", u->p.port, addr);
+#endif
             bool selected = ui->node.addr == s->addr && ui->node.state != JCL_NODE_IDLE;
             if (igSelectable_Bool(label, selected, ImGuiSelectableFlags_SpanAllColumns, V2(0, 0))) {
                 connect_to(ui, s->addr, s->name);
@@ -717,6 +1073,11 @@ void jcl_dhui_tick(jcl_dhui_t *ui, double now) {
         }
     }
     jcl_node_tick(&ui->node, now);
+    auto_adopt_tick(ui);
+#if JCL_DHUI_USB
+    usb_poll(ui);
+    flash_poll(ui);
+#endif
 
     if (ui->reconnect_at > 0 && now >= ui->reconnect_at) {
         ui->reconnect_at = 0;
